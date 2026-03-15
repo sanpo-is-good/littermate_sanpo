@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>Littermate World</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #87CEEB; }
+    canvas { display: block; }
+    #ui {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      color: #fff;
+      font-family: 'Segoe UI', sans-serif;
+      font-size: 13px;
+      text-shadow: 1px 1px 3px rgba(0,0,0,0.7);
+      pointer-events: none;
+      line-height: 1.8;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(135,206,235,0.85);
+      color: #234;
+      font-family: sans-serif;
+      font-size: 20px;
+      font-weight: bold;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+<div id="loading">モデルを読み込み中...</div>
+<div id="ui">
+  ドラッグ: 視点回転　|　右ドラッグ / 2本指: 移動　|　スクロール: ズーム
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader }    from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+
+// ─────────────────────────────────────────────
+// RENDERER / SCENE / CAMERA
+// ─────────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9FD8F0);
+scene.fog = new THREE.FogExp2(0xC0E8F8, 0.006);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 600);
+camera.position.set(0, 38, 80);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 2, 0);
+controls.maxPolarAngle = Math.PI / 2.08;
+controls.minDistance = 8;
+controls.maxDistance = 180;
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.update();
+
+// ─────────────────────────────────────────────
+// LIGHTING
+// ─────────────────────────────────────────────
+scene.add(new THREE.AmbientLight(0xfff0d0, 0.55));
+scene.add(new THREE.HemisphereLight(0x9FD8F0, 0x5a8a2a, 0.45));
+
+const sun = new THREE.DirectionalLight(0xffe090, 1.3);
+sun.position.set(70, 90, 50);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { near: 1, far: 320, left: -90, right: 90, top: 90, bottom: -90 });
+scene.add(sun);
+
+// ─────────────────────────────────────────────
+// TERRAIN MATH
+// ─────────────────────────────────────────────
+const HALF = 95; // world half-extent
+
+const PEAKS = [
+  { x: -48, z: -44, h: 24, r: 22 },
+  { x:  46, z: -40, h: 30, r: 21 },
+  { x: -40, z:  46, h: 20, r: 19 },
+  { x:  48, z:  44, h: 26, r: 22 },
+];
+
+// River waypoints (north → south, winding)
+const RWP = [
+  { x:  9, z: -90 },
+  { x:  6, z: -52 },
+  { x: 14, z: -24 },
+  { x: -6, z:   2 },
+  { x: -3, z:  28 },
+  { x: 11, z:  55 },
+  { x:  6, z:  90 },
+];
+const RWIDTH = 7.5;
+
+function segDist2(px, pz, ax, az, bx, bz) {
+  const dx = bx - ax, dz = bz - az;
+  const ls = dx * dx + dz * dz;
+  const t  = ls < 1e-8 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / ls));
+  const ex = ax + t * dx - px;
+  const ez = az + t * dz - pz;
+  return ex * ex + ez * ez;
+}
+
+function riverFactor(x, z) {
+  let d2 = Infinity;
+  for (let i = 0; i < RWP.length - 1; i++)
+    d2 = Math.min(d2, segDist2(x, z, RWP[i].x, RWP[i].z, RWP[i+1].x, RWP[i+1].z));
+  return Math.max(0, 1 - Math.sqrt(d2) / RWIDTH);
+}
+
+function getHeight(x, z) {
+  let h = 0;
+  for (const p of PEAKS) {
+    const d2 = (x - p.x) ** 2 + (z - p.z) ** 2;
+    const t  = Math.max(0, 1 - d2 / (p.r * p.r));
+    h += p.h * t * t * (3 - 2 * t);
+  }
+  h += Math.sin(x * 0.11) * 2.2 + Math.cos(z * 0.09) * 2.2;
+  h += Math.sin(x * 0.22 + z * 0.15) * 1.1;
+  h += Math.cos(x * 0.38 - z * 0.30) * 0.55;
+
+  const rf = riverFactor(x, z);
+  h = h * (1 - rf) - rf * 0.8;
+  return h;
+}
+
+// ─────────────────────────────────────────────
+// TERRAIN MESH
+// ─────────────────────────────────────────────
+const SEG = 90;
+const verts = [], cols = [], uvs = [], idxs = [];
+
+for (let iz = 0; iz <= SEG; iz++) {
+  for (let ix = 0; ix <= SEG; ix++) {
+    const x = (ix / SEG - 0.5) * HALF * 2;
+    const z = (iz / SEG - 0.5) * HALF * 2;
+    const y = getHeight(x, z);
+    verts.push(x, y, z);
+    uvs.push(ix / SEG, iz / SEG);
+
+    // vertex color
+    const rf = riverFactor(x, z);
+    let r, g, b;
+    if (rf > 0.45) {
+      const d = (rf - 0.45) / 0.55;
+      r = 0.08 + 0.06 * d; g = 0.32 + 0.18 * d; b = 0.78 + 0.14 * d;
+    } else if (y > 17) {
+      r = 0.90; g = 0.90; b = 0.94;          // 雪
+    } else if (y > 9) {
+      const t = (y - 9) / 8;
+      r = 0.50 + 0.08 * t; g = 0.44 + 0.04 * t; b = 0.36 + 0.04 * t; // 岩
+    } else if (y > 0.5) {
+      const lt = rf / 0.45;
+      r = 0.21 + 0.09 * lt; g = 0.50 + 0.09 * lt; b = 0.10 + 0.16 * lt; // 草
+    } else {
+      r = 0.28; g = 0.47; b = 0.22;          // 低草
+    }
+    cols.push(r, g, b);
+  }
+}
+
+for (let iz = 0; iz < SEG; iz++) {
+  for (let ix = 0; ix < SEG; ix++) {
+    const a = iz * (SEG + 1) + ix;
+    const b = a + SEG + 1;
+    idxs.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+}
+
+const tGeo = new THREE.BufferGeometry();
+tGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+tGeo.setAttribute('color',    new THREE.Float32BufferAttribute(cols,  3));
+tGeo.setAttribute('uv',       new THREE.Float32BufferAttribute(uvs,   2));
+tGeo.setIndex(idxs);
+tGeo.computeVertexNormals();
+
+const terrain = new THREE.Mesh(tGeo, new THREE.MeshLambertMaterial({ vertexColors: true }));
+terrain.receiveShadow = true;
+scene.add(terrain);
+
+// ─────────────────────────────────────────────
+// WATER SURFACE
+// ─────────────────────────────────────────────
+{
+  const wVerts = [], wIdxs = [];
+  for (let s = 0; s < RWP.length - 1; s++) {
+    const a = RWP[s], b = RWP[s + 1];
+    const dx = b.x - a.x, dz = b.z - a.z;
+    const len = Math.sqrt(dx * dx + dz * dz);
+    const nx = -dz / len, nz = dx / len;
+    const steps = Math.max(4, Math.ceil(len / 1.8));
+
+    for (let i = 0; i <= steps; i++) {
+      const t  = i / steps;
+      const cx = a.x + t * dx;
+      const cz = a.z + t * dz;
+      const cy = getHeight(cx, cz) + 0.18;
+      const hw = RWIDTH * 0.88;
+      const base = wVerts.length / 3;
+      wVerts.push(cx + nx * hw, cy, cz + nz * hw);
+      wVerts.push(cx - nx * hw, cy, cz - nz * hw);
+      if (i > 0) {
+        const p = base - 2;
+        wIdxs.push(p, p+1, base, p+1, base+1, base);
+      }
+    }
+  }
+  const wGeo = new THREE.BufferGeometry();
+  wGeo.setAttribute('position', new THREE.Float32BufferAttribute(wVerts, 3));
+  wGeo.setIndex(wIdxs);
+  wGeo.computeVertexNormals();
+  const water = new THREE.Mesh(wGeo, new THREE.MeshLambertMaterial({
+    color: 0x2266CC, transparent: true, opacity: 0.72, side: THREE.DoubleSide,
+  }));
+  scene.add(water);
+}
+
+// ─────────────────────────────────────────────
+// TREES
+// ─────────────────────────────────────────────
+const treeMats = {
+  trunk:    new THREE.MeshLambertMaterial({ color: 0x6b4220 }),
+  pine:     new THREE.MeshLambertMaterial({ color: 0x2a6030 }),
+  pineDark: new THREE.MeshLambertMaterial({ color: 0x1e4a24 }),
+  round:    new THREE.MeshLambertMaterial({ color: 0x3a7a30 }),
+  roundLt:  new THREE.MeshLambertMaterial({ color: 0x4e9040 }),
+};
+
+function canPlaceTree(x, z) {
+  const h = getHeight(x, z);
+  if (h < 0.3 || h > 8.5) return false;
+  if (riverFactor(x, z) > 0.30) return false;
+  for (const p of PEAKS) {
+    if ((x - p.x) ** 2 + (z - p.z) ** 2 < 81) return false;
+  }
+  return true;
+}
+
+function addTree(x, z) {
+  if (!canPlaceTree(x, z)) return;
+  const h  = getHeight(x, z);
+  const g  = new THREE.Group();
+  const th = 1.4 + Math.random() * 0.9;
+
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.16 + Math.random() * 0.07, 0.26 + Math.random() * 0.07, th, 6),
+    treeMats.trunk
+  );
+  trunk.position.y = th / 2;
+  trunk.castShadow = true;
+  g.add(trunk);
+
+  if (Math.random() < 0.55) {
+    // 松の木（階層型）
+    const tiers = 2 + Math.floor(Math.random() * 2);
+    for (let t = 0; t < tiers; t++) {
+      const ty   = th + t * 0.95;
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(1.7 - t * 0.38, 2.4 - t * 0.3, 7),
+        t % 2 === 0 ? treeMats.pine : treeMats.pineDark
+      );
+      cone.position.y = ty + (2.4 - t * 0.3) / 2;
+      cone.castShadow = true;
+      g.add(cone);
+    }
+  } else {
+    // 丸い広葉樹
+    const r    = 1.1 + Math.random() * 0.5;
+    const ball = new THREE.Mesh(
+      new THREE.SphereGeometry(r, 8, 7),
+      Math.random() < 0.5 ? treeMats.round : treeMats.roundLt
+    );
+    ball.position.y = th + r * 0.85;
+    ball.castShadow = true;
+    g.add(ball);
+  }
+
+  g.position.set(x, h, z);
+  g.rotation.y = Math.random() * Math.PI * 2;
+  scene.add(g);
+}
+
+// seeded random for consistent placement
+let seed = 137;
+function sRand() { seed = (seed * 1664525 + 1013904223) & 0xffffffff; return (seed >>> 0) / 4294967296; }
+
+for (let i = 0; i < 95; i++) {
+  addTree((sRand() - 0.5) * HALF * 1.85, (sRand() - 0.5) * HALF * 1.85);
+}
+
+// ─────────────────────────────────────────────
+// CLOUDS
+// ─────────────────────────────────────────────
+const cloudMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.82 });
+
+function makeCloud(x, y, z, scale) {
+  const g = new THREE.Group();
+  const n = 4 + Math.floor(Math.random() * 4);
+  for (let i = 0; i < n; i++) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(2.8 + Math.random() * 2.4, 7, 5), cloudMat);
+    m.position.set((Math.random() - 0.5) * 10, (Math.random() - 0.5) * 2.2, (Math.random() - 0.5) * 5);
+    g.add(m);
+  }
+  g.position.set(x, y, z);
+  g.scale.setScalar(scale);
+  return g;
+}
+
+const clouds = [];
+for (let i = 0; i < 10; i++) {
+  const c = makeCloud(
+    (Math.random() - 0.5) * 220,
+    42 + Math.random() * 25,
+    (Math.random() - 0.5) * 220,
+    0.9 + Math.random() * 0.6
+  );
+  scene.add(c);
+  clouds.push({ mesh: c, speed: 0.8 + Math.random() * 0.5 });
+}
+
+// ─────────────────────────────────────────────
+// AGENT SYSTEM
+// ─────────────────────────────────────────────
+function isWalkable(x, z) {
+  if (Math.abs(x) > HALF * 0.72 || Math.abs(z) > HALF * 0.72) return false;
+  const h  = getHeight(x, z);
+  if (h < 0.3 || h > 7.0) return false;
+  if (riverFactor(x, z) > 0.48) return false;
+  return true;
+}
+
+function randomWalkTarget() {
+  for (let i = 0; i < 300; i++) {
+    const x = (Math.random() - 0.5) * HALF * 1.3;
+    const z = (Math.random() - 0.5) * HALF * 1.3;
+    if (isWalkable(x, z)) return new THREE.Vector3(x, getHeight(x, z), z);
+  }
+  return new THREE.Vector3(0, getHeight(0, 0), 0);
+}
+
+class Agent {
+  constructor(pivot, animations, speed) {
+    this.pivot   = pivot;
+    this.speed   = speed;
+    this.target  = randomWalkTarget();
+    this.pause   = Math.random() * 1.5;
+    this.mixer   = new THREE.AnimationMixer(pivot.children[0]); // animation root = clone inside pivot
+    this.moving  = false;
+
+    if (animations.length > 0) {
+      this.action = this.mixer.clipAction(animations[0]);
+      this.action.timeScale = 0.65 + Math.random() * 0.55;
+      this.action.play();
+    }
+  }
+
+  update(dt) {
+    this.mixer.update(dt);
+
+    if (this.pause > 0) {
+      this.pause -= dt;
+      return;
+    }
+
+    const pos    = this.pivot.position;
+    const toGoal = new THREE.Vector3(this.target.x - pos.x, 0, this.target.z - pos.z);
+    const dist   = toGoal.length();
+
+    if (dist < 1.2) {
+      this.target = randomWalkTarget();
+      this.pause  = 0.4 + Math.random() * 2.5;
+      return;
+    }
+
+    toGoal.normalize();
+
+    // スムーズ回転
+    const angle = Math.atan2(toGoal.x, toGoal.z);
+    let diff    = angle - this.pivot.rotation.y;
+    while (diff >  Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    this.pivot.rotation.y += diff * Math.min(1, dt * 5.5);
+
+    // 移動
+    const nx = pos.x + toGoal.x * this.speed * dt;
+    const nz = pos.z + toGoal.z * this.speed * dt;
+
+    if (isWalkable(nx, nz)) {
+      pos.x = nx;
+      pos.z = nz;
+    } else {
+      this.target = randomWalkTarget();
+    }
+
+    // 地形に追従
+    pos.y = getHeight(pos.x, pos.z);
+  }
+}
+
+// ─────────────────────────────────────────────
+// LOAD GLB & SPAWN AGENTS
+// ─────────────────────────────────────────────
+const agents = [];
+
+new GLTFLoader().load(
+  './Meshy_AI_model_Animation_Walking_withSkin.glb',
+  (gltf) => {
+    document.getElementById('loading').remove();
+
+    const orig = gltf.scene;
+
+    // スケール正規化（身長 ≈ 1.6 world units）
+    const bbox   = new THREE.Box3().setFromObject(orig);
+    const size   = bbox.getSize(new THREE.Vector3());
+    const scale  = 1.6 / Math.max(size.x, size.y, size.z);
+    const footY  = bbox.min.y * scale; // 足元のY（スケール後）
+
+    const SPEEDS = [2.0, 2.3, 2.6, 1.8, 2.9, 2.1, 2.5, 1.9, 2.7];
+
+    for (let i = 0; i < 9; i++) {
+      const clone = SkeletonUtils.clone(orig);
+      clone.scale.setScalar(scale);
+      clone.position.y = -footY; // 足元をpivot Y=0 に合わせる
+      clone.traverse(n => {
+        if (n.isMesh) { n.castShadow = true; }
+      });
+
+      const pivot = new THREE.Group();
+      pivot.add(clone);
+
+      // バラバラの初期位置
+      const start = randomWalkTarget();
+      pivot.position.copy(start);
+      scene.add(pivot);
+
+      agents.push(new Agent(pivot, gltf.animations, SPEEDS[i]));
+    }
+  },
+  undefined,
+  (err) => {
+    const el = document.getElementById('loading');
+    if (el) el.textContent = 'モデル読み込みエラー: ' + err.message;
+    console.error(err);
+  }
+);
+
+// ─────────────────────────────────────────────
+// ANIMATION LOOP
+// ─────────────────────────────────────────────
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  // キャラクター更新
+  for (const ag of agents) ag.update(dt);
+
+  // 雲をゆっくり流す
+  for (const c of clouds) {
+    c.mesh.position.x += c.speed * dt;
+    if (c.mesh.position.x > 130) c.mesh.position.x = -130;
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// ─────────────────────────────────────────────
+// RESIZE
+// ─────────────────────────────────────────────
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
